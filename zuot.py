@@ -785,6 +785,22 @@ def _gh_dispatch_successor(chunk: int = 335) -> bool:
     return False
 
 
+def _snap_deadline(now: datetime, deadline: datetime) -> datetime:
+    """把收棒时间挪出盯盘窗口（工作日 09:15~14:50），保证每次交接都发生在非交易时段：
+    这样新起跑的 runner（空 DB 重建去重表）绝不会把几分钟前刚推过的信号再推一遍。
+    - 若收棒时间落在窗口内：优先提前到当天 09:12（离窗口开始还差 3 分钟以上时）；
+    - 否则（已经 09:12 之后）就顺延到 14:50 收盘收棒。"""
+    if deadline.weekday() >= 5:
+        return deadline
+    hm = deadline.strftime("%H:%M")
+    if not ("09:15" <= hm < "14:50"):
+        return deadline
+    back = deadline.replace(hour=9, minute=12, second=0, microsecond=0)
+    if (back - now).total_seconds() >= 180:
+        return back
+    return deadline.replace(hour=14, minute=50, second=0, microsecond=0)
+
+
 def cmd_github_relay(a) -> int:
     """GitHub Actions 接力棒：一棒最多 chunk 分钟。
     - 在工作日 09:15~14:50 之间：每 25 秒刷新一轮（盯盘、推信号）；
@@ -795,8 +811,12 @@ def cmd_github_relay(a) -> int:
     chunk = float(getattr(a, "chunk", 335) or 335)
     chunk = max(1.0, min(chunk, 340.0))
     started = time.time()
-    deadline = started + chunk * 60
-    log(f"===== 做T助手(GitHub relay) 启动 pid={os.getpid()} now={now_cst():%F %T} 本棒={chunk:.0f}分钟 =====")
+    now0 = now_cst()
+    dl_dt = now0 + timedelta(minutes=chunk)
+    if chunk >= 60:  # 手动的短测试棒（<60 分钟）不做窗口对齐
+        dl_dt = _snap_deadline(now0, dl_dt)
+    deadline = started + max(30.0, (dl_dt - now0).total_seconds())
+    log(f"===== 做T助手(GitHub relay) 启动 pid={os.getpid()} now={now0:%F %T} 本棒={chunk:.0f}分钟 收棒={dl_dt:%F %H:%M} =====")
     mon = Monitor()
     last_hb = 0.0
     while time.time() < deadline:

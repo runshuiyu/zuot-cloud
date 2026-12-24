@@ -752,6 +752,79 @@ def cmd_github_run(a) -> int:
         time.sleep(25)
 
 
+def _next_window_start(now: datetime) -> datetime:
+    """下一个盯盘窗口起点：工作日 09:15。"""
+    cand = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    if now >= cand:
+        cand = cand + timedelta(days=1)
+    while cand.weekday() >= 5:
+        cand = cand + timedelta(days=1)
+    return cand
+
+
+def _gh_dispatch_successor(chunk: int = 335) -> bool:
+    """用仓库自带的 GITHUB_TOKEN 派发下一棒（workflow_dispatch 不受 schedule 延迟影响，通常 20~60 秒内起跑）。"""
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    repo = os.environ.get("GITHUB_REPOSITORY") or "runshuiyu/zuot-cloud"
+    if not token:
+        log("[relay] 缺少 GITHUB_TOKEN，无法交接")
+        return False
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/zuot-gh.yml/dispatches"
+    body = {"ref": "main", "inputs": {"mode": "relay", "chunk": str(int(chunk))}}
+    hdr = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    for i in range(1, 4):
+        try:
+            r = requests.post(url, json=body, headers=hdr, timeout=30)
+            if r.status_code in (200, 201, 204):
+                log(f"[relay] 已派发下一棒（HTTP {r.status_code}，第 {i} 次）")
+                return True
+            log(f"[relay] 派发失败（第 {i} 次）HTTP {r.status_code}: {r.text[:200]}")
+        except Exception as e:  # noqa: BLE001
+            log(f"[relay] 派发异常（第 {i} 次）: {e}")
+        time.sleep(15)
+    return False
+
+
+def cmd_github_relay(a) -> int:
+    """GitHub Actions 接力棒：一棒最多 chunk 分钟。
+    - 在工作日 09:15~14:50 之间：每 25 秒刷新一轮（盯盘、推信号）；
+    - 其余时间：休眠等待下一个 09:15（每 30 秒醒一次看表，每 30 分钟打一条心跳）；
+    - 本棒临近结束：派发下一棒（workflow_dispatch，秒级起跑）→ 全天候不断链，开盘误差 ≈ runner 启动 20~40 秒。"""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    init_db()
+    chunk = float(getattr(a, "chunk", 335) or 335)
+    chunk = max(1.0, min(chunk, 340.0))
+    started = time.time()
+    deadline = started + chunk * 60
+    log(f"===== 做T助手(GitHub relay) 启动 pid={os.getpid()} now={now_cst():%F %T} 本棒={chunk:.0f}分钟 =====")
+    mon = Monitor()
+    last_hb = 0.0
+    while time.time() < deadline:
+        now = now_cst()
+        hm = now.strftime("%H:%M")
+        in_win = now.weekday() < 5 and "09:15" <= hm < "14:50"
+        if in_win:
+            try:
+                mon.refresh()
+            except Exception as e:  # noqa: BLE001
+                log(f"[错误] relay refresh 异常: {e}")
+            if time.time() - last_hb > 1800:
+                last_hb = time.time()
+                log(f"[心跳] {now:%F %T} 盯盘中 状态={mon.status.get('trading_status')} 池子={len(load_config().get('watch') or [])} 只 "
+                    f"本棒剩 {(deadline - time.time()) / 60:.0f} 分钟", quiet=True)
+            time.sleep(max(1.0, min(25.0, deadline - time.time())))
+        else:
+            nxt = _next_window_start(now)
+            if time.time() - last_hb > 1800:
+                last_hb = time.time()
+                log(f"[心跳] {now:%F %T} 休眠中，下一盯盘窗口 {nxt:%F %H:%M}，本棒剩 {(deadline - time.time()) / 60:.0f} 分钟", quiet=True)
+            remain = min((nxt - now).total_seconds(), deadline - time.time())
+            time.sleep(max(1.0, min(30.0, remain)))
+    ok = _gh_dispatch_successor(335)
+    log(f"[relay] 本棒结束（now={now_cst():%F %T}），交接{'成功' if ok else '失败'}")
+    return 0 if ok else 1
+
+
 def cmd_add(a) -> int:
     cfg = load_config()
     try:
@@ -885,6 +958,10 @@ def main() -> int:
     p = sub.add_parser("github-run")
     p.add_argument("--until", default="14:50")
     p.set_defaults(fn=cmd_github_run)
+
+    p = sub.add_parser("github-relay")
+    p.add_argument("--chunk", default="335")
+    p.set_defaults(fn=cmd_github_relay)
 
     p = sub.add_parser("add")
     p.add_argument("code")

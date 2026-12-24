@@ -1,28 +1,24 @@
 name: zuot-gh
 
-# 做T助手 · GitHub Actions 云端盯盘
-# 每个交易日 09:00~14:40（北京时间）每 30 分钟触发一次；
-# 第一个跑起来的任务会在 concurrency 组里独占运行到 14:50 收盘前，其余触发排队后自动秒退。
+# 做T助手 · GitHub Actions 云端「接力棒」盯盘（秒级开盘，不依赖 schedule 准点）
+# 一棒最多跑 335 分钟(5h35)，收棒前用 GITHUB_TOKEN 调 workflow_dispatch 派发下一棒（约 20~40 秒起跑），
+# 24 小时不断链：工作日 09:15~14:50 盯盘（25 秒/轮），其余时间休眠等下一个 09:15。
+# schedule 只做“断链复活兜底”（每小时一次，断链后最多 1 小时自愈）。
 on:
   schedule:
-    - cron: '0 1 * * 1-5'    # 09:00 CST
-    - cron: '30 1 * * 1-5'   # 09:30
-    - cron: '0 2 * * 1-5'    # 10:00
-    - cron: '30 2 * * 1-5'   # 10:30
-    - cron: '0 3 * * 1-5'    # 11:00
-    - cron: '30 3 * * 1-5'   # 11:30
-    - cron: '0 4 * * 1-5'    # 12:00
-    - cron: '30 4 * * 1-5'   # 12:30
-    - cron: '0 5 * * 1-5'    # 13:00
-    - cron: '30 5 * * 1-5'   # 13:30
-    - cron: '0 6 * * 1-5'    # 14:00
-    - cron: '20 6 * * 1-5'   # 14:20
-    - cron: '40 6 * * 1-5'   # 14:40
+    - cron: '0 * * * *'               # 复活兜底：每小时
+    - cron: '15,30,45 1 * * 1-5'      # 早盘加固（09:15 / 09:30 / 09:45 CST）
+    - cron: '0,30 5 * * 1-5'          # 13:00 / 13:30 CST
+    - cron: '0 6 * * 1-5'             # 14:00 CST
+    - cron: '20,40 6 * * 1-5'         # 14:20 / 14:40 CST
   workflow_dispatch:
     inputs:
       mode:
-        description: 'run=正常盯盘到14:50 / test=只发一条飞书测试消息'
-        default: 'run'
+        description: 'relay=接力盯盘（默认）/ test=只发一条飞书测试消息'
+        default: 'relay'
+      chunk:
+        description: '本棒时长(分钟)，默认 335；交接出去的下一棒固定 335'
+        default: '335'
 
 concurrency:
   group: zuot-gh
@@ -30,11 +26,12 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 358
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -58,21 +55,28 @@ jobs:
           PY
 
       - name: 测试推送
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'test' }}
+        if: ${{ github.event.inputs.mode == 'test' }}
         run: python3 zuot.py test
 
-      - name: 盯盘循环（09:15 → 14:50）
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.mode == 'test') }}
-        run: python3 zuot.py github-run --until 14:50
+      - name: 接力盯盘
+        if: ${{ github.event.inputs.mode != 'test' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CHUNK: ${{ github.event.inputs.chunk }}
+        run: |
+          echo "start=$(date -u +%T)Z chunk=${CHUNK:-335} event=${{ github.event_name }} run=${{ github.run_number }}"
+          python3 zuot.py github-relay --chunk "${CHUNK:-335}"
 
-      - name: 心跳（保持仓库活跃，防止 60 天无活动被停用定时任务）
+      - name: 心跳（每天一次提交，保持仓库活跃，防止 60 天无活动被停用定时任务）
         if: always()
         run: |
+          d=$(date -u +%F)
+          if grep -q "^$d" state/heartbeat.txt 2>/dev/null; then echo "今天已记过心跳"; exit 0; fi
           mkdir -p state
-          echo "$(date -u +'%Y-%m-%d %H:%M UTC') run=${{ github.run_number }} event=${{ github.event_name }} result=ok" > state/heartbeat.txt
+          echo "$d $(date -u +%H:%M) UTC run=${{ github.run_number }}" > state/heartbeat.txt
           git config user.name "zuot-bot"
           git config user.email "zuot-bot@users.noreply.github.com"
           git add state/heartbeat.txt
-          git commit -m "heartbeat $(date -u +%F)" || exit 0
+          git commit -m "heartbeat $d" || exit 0
           git pull --rebase -q || true
           git push -q || true

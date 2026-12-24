@@ -1,0 +1,34 @@
+name: zuot-probe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/probe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q requests
+      - name: 写入配置（关闭推送，只探测行情）
+        env:
+          ZUOT_CONFIG: ${{ secrets.ZUOT_CONFIG }}
+        run: |
+          printf '%s' "$ZUOT_CONFIG" > config.json
+          python3 -c "import json;c=json.load(open('config.json'));c['notify']['enabled']=False;json.dump(c,open('config.json','w'),ensure_ascii=False)"
+      - name: 单轮探测
+        run: |
+          python3 zuot.py once
+          echo "===== zuot.log ====="
+          tail -40 data/zuot.log || true
+          echo "===== 当日已记录信号 ====="
+          python3 zuot.py signals || true
